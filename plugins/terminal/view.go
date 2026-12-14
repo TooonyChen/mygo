@@ -95,6 +95,7 @@ func View(t *Terminal) ui.Element {
 		if v.root == root {
 			v.resetPointer()
 			v.reportHover(hoveredLink{})
+			v.reportSelection(SelectionState{})
 		}
 		if t.draw.CompareAndSwap(draw, nil) {
 			v.stopTimers()
@@ -312,13 +313,14 @@ type view struct {
 	// What the rows and the overlay last painted of what is not in the
 	// rows' caches, to paint again what changed: the cursor, the search's
 	// matches, the hovered link, the images, and the overlay's state.
-	shownCursor  cursorLook
-	shownMatches []matchSpan
-	shownHover   linkSpan
-	reportedLink hoveredLink
-	shownImages  []shownImage
-	shownVirtual int
-	shownOverlay overlayLook
+	shownCursor       cursorLook
+	shownMatches      []matchSpan
+	shownHover        linkSpan
+	reportedLink      hoveredLink
+	reportedSelection SelectionState
+	shownImages       []shownImage
+	shownVirtual      int
+	shownOverlay      overlayLook
 
 	keys    *vt.KeyEncoder
 	mouse   *vt.MouseEncoder
@@ -433,6 +435,8 @@ func (v *view) resetPointer() {
 	v.shownHover = linkSpan{}
 	v.t.mu.Lock()
 	v.setHover("", false, linkSpan{})
+	v.t.selectionGrid = selectionGrid{}
+	v.t.selectionPointer, v.t.selectionDrag = false, false
 	v.t.mu.Unlock()
 }
 
@@ -649,6 +653,7 @@ func (v *view) update(now time.Time, all bool) {
 		t.mu.Unlock()
 		v.resetPointer()
 		v.reportHover(hoveredLink{})
+		v.reportSelection(SelectionState{})
 		v.lines = v.lines[:0]
 		v.root.Repaint()
 		v.rows0.Set(0)
@@ -656,6 +661,8 @@ func (v *view) update(now time.Time, all bool) {
 	}
 	size := gridSize{v.cols, v.rows, v.cellW, v.cellH}
 	onResize := t.viewResize(size)
+	t.selectionGrid = v.selectionLayout()
+	v.cancelSelectionDrag()
 	if v.ticking && v.gesture != nil {
 		v.autoscroll()
 	}
@@ -698,6 +705,11 @@ func (v *view) update(now time.Time, all bool) {
 	v.matches, v.matchBuf = t.viewportMatches(v.matches, v.matchBuf, tc, tr)
 	if !held {
 		v.readImages(t.term)
+	}
+	var selection SelectionState
+	reportSelection := !held && t.opts.OnSelectionChange != nil
+	if reportSelection {
+		selection = t.selectionStateLocked()
 	}
 	t.mu.Unlock()
 	rs := t.rs
@@ -819,6 +831,9 @@ func (v *view) update(now time.Time, all bool) {
 	}
 	if all || prev == nil {
 		v.root.Repaint()
+	}
+	if reportSelection {
+		v.reportSelection(selection)
 	}
 }
 
@@ -1435,7 +1450,7 @@ func (v *view) clearScreen() bool {
 		t.mu.Unlock()
 		return false
 	}
-	t.term.SetSelection(nil)
+	t.clearSelectionLocked()
 	t.term.ScrollToBottom()
 	t.mu.Unlock()
 	if on := t.opts.OnClear; on != nil && on(ClearScreen) {
@@ -1569,7 +1584,7 @@ func (v *view) encodeKey(k vt.KeyEvent, press bool) bool {
 	t.in.push(append([]byte(nil), b...))
 	if press {
 		t.term.ScrollToBottom()
-		t.term.SetSelection(nil)
+		t.clearSelectionLocked()
 	}
 	return true
 }
@@ -1599,7 +1614,7 @@ func (v *view) sendText(text string) {
 	t.mu.Lock()
 	if t.term != nil {
 		t.term.ScrollToBottom()
-		t.term.SetSelection(nil)
+		t.clearSelectionLocked()
 	}
 	t.mu.Unlock()
 	t.Send([]byte(text))
@@ -1633,7 +1648,7 @@ func (v *view) copy(clear bool) bool {
 	text, ok := "", false
 	if t.term != nil {
 		if text, ok = t.term.SelectionText(); ok && text != "" && clear {
-			t.term.SetSelection(nil)
+			t.clearSelectionLocked()
 		}
 	}
 	t.mu.Unlock()
@@ -1693,13 +1708,7 @@ func (v *view) paste() bool {
 
 // clearSelection lets go of the selection.
 func (v *view) clearSelection() {
-	t := v.t
-	t.mu.Lock()
-	if t.term != nil {
-		t.term.SetSelection(nil)
-	}
-	t.mu.Unlock()
-	v.invalidate()
+	v.t.ClearSelection()
 }
 
 func (v *view) selectAll() {
@@ -1708,6 +1717,8 @@ func (v *view) selectAll() {
 	text := ""
 	if t.term != nil {
 		if s, ok := t.term.SelectAll(); ok {
+			t.selectionPointer, t.selectionDrag = false, false
+			v.cancelSelectionDrag()
 			t.term.SetSelection(&s)
 			if t.opts.CopyOnSelect == CopyOnSelectClipboard {
 				text, _ = t.term.SelectionText()
@@ -1745,10 +1756,14 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 	if t.term == nil || v.cellW == 0 {
 		return false
 	}
+	v.cancelSelectionDrag()
 	if ev.kind == ui.PointerCancel {
 		// The system took the press: what it did ends.
 		v.selecting, v.extending, v.ticking, v.barHeld, v.linkPress = false, false, false, false, false
 		v.reporting, v.middleHeld = false, false
+		if t.selectionDrag {
+			t.selectionPointer, t.selectionDrag = false, false
+		}
 		return true
 	}
 	if v.middleHeld && ev.button == 2 {
@@ -1808,6 +1823,7 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 			return false
 		}
 		v.selecting = true
+		t.selectionDrag, t.selectionPointer = true, true
 		v.extending = ev.mods&ui.Shift != 0 && t.term.ExtendSelection(ref)
 		if v.extending {
 			v.gesture.Reset(t.term)
@@ -1816,6 +1832,7 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 		if s, ok := v.gesture.Press(t.term, ref, px, py, uint64(v.now().UnixNano())); ok {
 			t.term.SetSelection(&s)
 		} else {
+			// A single press is still the beginning of a drag.
 			t.term.SetSelection(nil)
 		}
 		return true
@@ -1842,6 +1859,7 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 			return false
 		}
 		v.selecting, v.ticking = false, false
+		t.selectionDrag = false
 		ref, ok := t.term.CellAt(col, row)
 		if v.extending {
 			v.extending = false
